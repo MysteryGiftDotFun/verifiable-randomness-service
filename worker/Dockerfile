@@ -24,8 +24,9 @@ RUN npm run build
 # Copy inlined landing scripts to dist/static/ for landing page (after build creates dist/)
 RUN mkdir -p dist/static && cp static/*.js dist/static/ && ls -la dist/
 
-# Remove dev dependencies
-RUN npm prune --omit=dev --install-links=true \
+# Reinstall the locked production dependency graph after compilation. npm prune
+# can remove the packed local file dependency even when it is still required.
+RUN npm ci --omit=dev --install-links=true \
   && node --input-type=module -e "await import('bigint-buffer')"
 
 # Create non-root runtime user. The app only needs read access to /app,

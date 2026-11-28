@@ -24,7 +24,7 @@ services:
       start_period: 10s
 
   randomness-prod:
-    image: ghcr.io/thomasjvu/vrf-service:0.1.8-BETA.10-ecb2e5f
+    image: ghcr.io/thomasjvu/vrf-service:0.1.8-BETA.10-20261128
     ports:
       - "3000:3000"
     depends_on:
