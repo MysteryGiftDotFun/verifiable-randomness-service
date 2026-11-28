@@ -3,6 +3,9 @@
   "version": "1.1.6",
   "description": "Pure JavaScript bigint-buffer compatibility fork with the unsafe native converter removed",
   "main": "dist/node.js",
+  "files": [
+    "dist"
+  ],
   "browser": {
     "./dist/node.js": "./dist/browser.js"
   },

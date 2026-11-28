@@ -24,8 +24,7 @@ RUN npm run build
 # Copy inlined landing scripts to dist/static/ for landing page (after build creates dist/)
 RUN mkdir -p dist/static && cp static/*.js dist/static/ && ls -la dist/
 
-# Reinstall the locked production dependency graph after compilation. npm prune
-# can remove the packed local file dependency even when it is still required.
+# Install only the locked production dependencies after compilation.
 RUN npm ci --omit=dev --install-links=true \
   && node --input-type=module -e "await import('bigint-buffer')"
 
