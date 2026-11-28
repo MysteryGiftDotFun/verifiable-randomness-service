@@ -24,7 +24,11 @@ const __dirname = path.dirname(__filename);
 // x402 Official packages - ESM imports
 import { paymentMiddleware } from "@x402/express";
 
-import { x402ResourceServer, HTTPFacilitatorClient } from "@x402/core/server";
+import {
+  x402ResourceServer,
+  HTTPFacilitatorClient,
+  type RoutesConfig,
+} from "@x402/core/server";
 
 // Use official x402 schemes (merchant-side) with PayAI hosted facilitator
 // NOTE: @payai/x402-* schemes are for SELF-HOSTED facilitators, NOT for PayAI hosted
@@ -34,6 +38,9 @@ import { ExactSvmScheme } from "@x402/svm/exact/server";
 import { facilitator } from "@payai/facilitator";
 
 import { renderLandingPage } from "./landing.js";
+import { createDrawProof } from "./draw-proof.js";
+import { paymentRecovery } from "./payment-recovery.js";
+import { exactPaymentIdentity } from "./exact-payment-identity.js";
 import {
   isProductionEnvironment,
   paidRngBlockReason,
@@ -64,6 +71,8 @@ app.use(
     credentials: true,
     optionsSuccessStatus: 200,
     exposedHeaders: [
+      "idempotency-replayed",
+      "retry-after",
       "payment-required",
       "payment-response",
       "PAYMENT-REQUIRED",
@@ -575,6 +584,15 @@ function isReplayBackendUnavailable(error: unknown): boolean {
 
 // In-memory LRU fallback when Redis is unavailable (non-production only)
 const PAYMENT_REPLAY_TTL_SECONDS = X402_EVM_PAYMENT_TIMEOUT_SECONDS;
+const recovery = paymentRecovery(
+  () => redisReadyForReplay() ? redis : null,
+  PAYMENT_REPLAY_TTL_SECONDS,
+  "rng",
+);
+x402Server.onBeforeSettle(async ({ transportContext }) => recovery.beforeSettle(transportContext));
+x402Server.onAfterSettle(async ({ result }) => recovery.afterSettle(result));
+x402Server.onVerifiedPaymentCanceled(async () => recovery.cancel());
+
 const usedPayloadHashes = new LRUCache<string, boolean>({
   max: 10000,
   ttl: PAYMENT_REPLAY_TTL_SECONDS * 1000,
@@ -582,23 +600,6 @@ const usedPayloadHashes = new LRUCache<string, boolean>({
 });
 
 // Replay protection helpers
-async function hasPayloadHash(hash: string): Promise<boolean> {
-  if (productionRequiresRedisReplay() && !redisReadyForReplay()) {
-    throw replayBackendUnavailableError();
-  }
-  if (redisReadyForReplay()) {
-    try {
-      const exists = await redis!.exists(`replay:${hash}`);
-      return exists === 1;
-    } catch {
-      if (productionRequiresRedisReplay()) {
-        throw replayBackendUnavailableError();
-      }
-      // Non-production: fall through to LRU
-    }
-  }
-  return usedPayloadHashes.has(hash);
-}
 
 /**
  * Atomically claim a payment payload hash for one-time use.
@@ -607,13 +608,21 @@ async function hasPayloadHash(hash: string): Promise<boolean> {
  * for the check+set pair since JS is single-threaded).
  * Production fails closed when Redis is unavailable (no LRU fallthrough).
  */
-async function tryClaimPayloadHash(hash: string): Promise<boolean> {
+async function tryClaimPayloadHash(hash: string, legacyHash?: string): Promise<boolean> {
   if (productionRequiresRedisReplay() && !redisReadyForReplay()) {
     throw replayBackendUnavailableError();
   }
 
   if (redisReadyForReplay()) {
     try {
+      // Respect encoded-header claims written before authorization identities.
+      if (
+        legacyHash &&
+        legacyHash !== hash &&
+        (await redis!.exists(`replay:${legacyHash}`))
+      ) {
+        return false;
+      }
       // EVM proofs can remain valid for one hour; retain every claim for that maximum.
       const result = await redis!.set(
         `replay:${hash}`,
@@ -640,11 +649,6 @@ async function tryClaimPayloadHash(hash: string): Promise<boolean> {
   }
   usedPayloadHashes.set(hash, true);
   return true;
-}
-
-async function addPayloadHash(hash: string): Promise<void> {
-  // Prefer atomic claim; keep non-atomic set for callers that only need write
-  await tryClaimPayloadHash(hash);
 }
 
 async function removePayloadHash(hash: string): Promise<void> {
@@ -797,13 +801,8 @@ function verifyInternalSecret(req: Request): boolean {
 }
 
 function paymentPayloadHash(req: Request): string | null {
-  const paymentHeader =
-    req.get("X-Payment") ||
-    req.get("PAYMENT-SIGNATURE") ||
-    req.get("payment-signature") ||
-    "";
-  if (!paymentHeader) return null;
-  return crypto.createHash("sha256").update(paymentHeader).digest("hex");
+  const paymentHeader = req.get("payment-signature") || req.get("x-payment");
+  return paymentHeader ? exactPaymentIdentity(paymentHeader) : null;
 }
 
 /**
@@ -821,8 +820,14 @@ async function assertPaymentNotReplayed(
   const h = paymentPayloadHash(req);
   if (!h) return true;
   try {
-    const claimed = await tryClaimPayloadHash(h);
+    if (!(await recovery.admit())) return false;
+    const legacyHeader = req.get("x-payment") || req.get("payment-signature");
+    const legacyHash = legacyHeader
+      ? crypto.createHash("sha256").update(legacyHeader).digest("hex")
+      : undefined;
+    const claimed = await tryClaimPayloadHash(h, legacyHash);
     if (!claimed) {
+      await recovery.cancel();
       res.status(409).json({ error: "Payment payload already used" });
       return false;
     }
@@ -841,6 +846,7 @@ async function assertPaymentNotReplayed(
 async function rollbackClaimedPayment(req: Request): Promise<void> {
   const h = (req as any).claimedPaymentHash as string | undefined;
   if (!h) return;
+  await recovery.cancel();
   await removePayloadHash(h);
   delete (req as any).claimedPaymentHash;
 }
@@ -861,78 +867,75 @@ async function rejectPaid400(
 // This handles 402 responses, payment verification, and settlement automatically
 const x402RouteAccepts = buildX402Accepts("$0.01");
 
-const paidRandomPaths = new Set([
-  "/v1/randomness",
-  "/v1/random/number",
-  "/v1/random/pick",
-  "/v1/random/shuffle",
-  "/v1/random/winners",
-  "/v1/random/uuid",
-  "/v1/random/dice",
-]);
-
-const x402Pay = paymentMiddleware(
-  {
-    "POST /v1/randomness": {
-      accepts: x402RouteAccepts,
-      description: "TEE Randomness Request",
-      mimeType: "application/json",
-    },
-    "POST /v1/random/number": {
-      accepts: x402RouteAccepts,
-      description: "Random Number Generation",
-      mimeType: "application/json",
-    },
-    "POST /v1/random/pick": {
-      accepts: x402RouteAccepts,
-      description: "Random Pick from List",
-      mimeType: "application/json",
-    },
-    "POST /v1/random/shuffle": {
-      accepts: x402RouteAccepts,
-      description: "Random List Shuffle",
-      mimeType: "application/json",
-    },
-    "POST /v1/random/winners": {
-      accepts: x402RouteAccepts,
-      description: "Random Winner Selection",
-      mimeType: "application/json",
-    },
-    "POST /v1/random/uuid": {
-      accepts: x402RouteAccepts,
-      description: "UUIDv4 Generation",
-      mimeType: "application/json",
-    },
-    "POST /v1/random/dice": {
-      accepts: x402RouteAccepts,
-      description: "Dice Roll",
-      mimeType: "application/json",
-    },
+const paidRoutes = {
+  "POST /v1/randomness": {
+    accepts: x402RouteAccepts,
+    description: "TEE Randomness Request",
+    mimeType: "application/json",
   },
-  x402Server,
+  "POST /v1/random/number": {
+    accepts: x402RouteAccepts,
+    description: "Random Number Generation",
+    mimeType: "application/json",
+  },
+  "POST /v1/random/pick": {
+    accepts: x402RouteAccepts,
+    description: "Random Pick from List",
+    mimeType: "application/json",
+  },
+  "POST /v1/random/shuffle": {
+    accepts: x402RouteAccepts,
+    description: "Random List Shuffle",
+    mimeType: "application/json",
+  },
+  "POST /v1/random/winners": {
+    accepts: x402RouteAccepts,
+    description: "Random Winner Selection",
+    mimeType: "application/json",
+  },
+  "POST /v1/random/uuid": {
+    accepts: x402RouteAccepts,
+    description: "UUIDv4 Generation",
+    mimeType: "application/json",
+  },
+  "POST /v1/random/dice": {
+    accepts: x402RouteAccepts,
+    description: "Dice Roll",
+    mimeType: "application/json",
+  },
+} satisfies RoutesConfig;
+const paidRandomPaths = new Set(
+  Object.keys(paidRoutes).map((route) => route.slice("POST ".length)),
 );
+const x402Pay = paymentMiddleware(paidRoutes, x402Server);
 
 // Internal secret bypasses x402; everyone else pays
 app.use((req, res, next) => {
   const internalService = verifyInternalSecret(req);
-  const isPaidRequest =
-    req.method.toUpperCase() === "POST" && paidRandomPaths.has(req.path);
+  // Match Express: literals are case-insensitive and one trailing slash is optional.
+  const routePath = req.path.toLowerCase().replace(/\/$/, "");
+  const isPaidRequest = req.method === "POST" && paidRandomPaths.has(routePath);
 
-  const blockReason = paidRngBlockReason({
-    isPaidRequest,
-    internalService,
-    redisReady: redisReadyForReplay(),
-    teeReady: TEE_TYPE === "tdx",
-  });
-  if (blockReason) {
-    return res.status(503).json({ error: blockReason });
-  }
+  const processRequest = () => {
+    const blockReason = paidRngBlockReason({
+      isPaidRequest,
+      internalService,
+      redisReady: redisReadyForReplay(),
+      teeReady: TEE_TYPE === "tdx",
+    });
+    if (blockReason) {
+      return res.status(503).json({ error: blockReason });
+    }
+    if (internalService) {
+      (req as any).internalService = true;
+      return next();
+    }
+    if (!isPaidRequest) return next();
+    return x402Pay(req, res, next);
+  };
 
-  if (internalService) {
-    (req as any).internalService = true;
-    return next();
-  }
-  return x402Pay(req, res, next);
+  if (internalService || !isPaidRequest) return processRequest();
+  return recovery.run(req, res, processRequest);
 });
 
 /**
@@ -1181,29 +1184,30 @@ app.post(
         return;
       }
 
+      if (request_hash !== undefined && typeof request_hash !== "string") {
+        await rejectPaid400(req, res, { error: "request_hash must be a string" });
+        return;
+      }
+
       usageStats.totalRequests++;
-
-      const bytesNeeded = Math.ceil(items.length * 4);
-      const randomBytes = crypto.randomBytes(Math.max(32, bytesNeeded));
-      const seed = randomBytes.slice(0, 32).toString("hex");
-
+      const { seed, proof, below } = createDrawProof(
+        "shuffle",
+        [items],
+        request_hash ?? "",
+      );
       const shuffled = [...items];
       for (let i = shuffled.length - 1; i > 0; i--) {
-        const offset = (shuffled.length - 1 - i) * 4;
-        const randomValue = randomBytes.readUInt32BE(
-          offset % randomBytes.length,
-        );
-        const j = randomValue % (i + 1);
+        const j = below(i + 1);
         [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
       }
 
-      const rHash = request_hash || `shuffle:${items.length}`;
+      const rHash = proof.request_hash;
       const attestation = await generateAttestation(seed, rHash);
 
       const result: RandomnessResult = {
         type: "shuffle",
         value: shuffled,
-        params: { count: items.length },
+        params: { proof_version: proof.version, count: items.length },
       };
 
       const commitment = await runCommitments(
@@ -1221,6 +1225,7 @@ app.post(
         shuffled,
         original_count: items.length,
         random_seed: seed,
+        proof,
         attestation,
         timestamp: Date.now(),
         tee_type: TEE_TYPE,
@@ -1254,9 +1259,9 @@ app.post(
         return;
       }
 
-      if (typeof count !== "number" || count < 1) {
+      if (!Number.isInteger(count) || count < 1) {
         await rejectPaid400(req, res, {
-          error: "count must be a positive number",
+          error: "count must be a positive integer",
         });
         return;
       }
@@ -1275,39 +1280,33 @@ app.post(
         return;
       }
 
-      usageStats.totalRequests++;
-
-      const bytesNeeded = Math.ceil(count * 4);
-      const randomBytes = crypto.randomBytes(Math.max(32, bytesNeeded));
-      const seed = randomBytes.slice(0, 32).toString("hex");
-
-      const itemsCopy = [...items];
-      const winners: any[] = [];
-
-      for (let i = 0; i < count; i++) {
-        const offset = i * 4;
-        const randomValue = randomBytes.readUInt32BE(
-          offset % randomBytes.length,
-        );
-
-        const j = i + (randomValue % (itemsCopy.length - i));
-
-        [itemsCopy[i], itemsCopy[j]] = [itemsCopy[j], itemsCopy[i]];
-
-        winners.push({
-          item: itemsCopy[i],
-          index: items.indexOf(itemsCopy[i]),
-          position: i + 1,
-        });
+      if (request_hash !== undefined && typeof request_hash !== "string") {
+        await rejectPaid400(req, res, { error: "request_hash must be a string" });
+        return;
       }
 
-      const rHash = request_hash || `winners:${count}of${items.length}`;
+      usageStats.totalRequests++;
+      const { seed, proof, below } = createDrawProof(
+        "winners",
+        [items, count],
+        request_hash ?? "",
+      );
+      const indices = items.map((_, index) => index);
+      const winners = [];
+      for (let i = 0; i < count; i++) {
+        const j = i + below(indices.length - i);
+        [indices[i], indices[j]] = [indices[j], indices[i]];
+        const index = indices[i];
+        winners.push({ item: items[index], index, position: i + 1 });
+      }
+
+      const rHash = proof.request_hash;
       const attestation = await generateAttestation(seed, rHash);
 
       const result: RandomnessResult = {
         type: "winners",
         value: winners,
-        params: { count: winners.length, total_items: items.length },
+        params: { proof_version: proof.version, count: winners.length, total_items: items.length },
       };
 
       const commitment = await runCommitments(
@@ -1326,6 +1325,7 @@ app.post(
         count: winners.length,
         total_items: items.length,
         random_seed: seed,
+        proof,
         attestation,
         timestamp: Date.now(),
         tee_type: TEE_TYPE,
@@ -1450,25 +1450,27 @@ app.post(
         return;
       }
 
-      usageStats.totalRequests++;
-
-      const randomBytes = crypto.randomBytes(Math.max(32, numDice * 4));
-      const seed = randomBytes.slice(0, 32).toString("hex");
-
-      const rolls: number[] = [];
-      for (let i = 0; i < numDice; i++) {
-        const value = randomBytes.readUInt32BE((i * 4) % randomBytes.length);
-        rolls.push((value % sides) + 1);
+      if (request_hash !== undefined && typeof request_hash !== "string") {
+        await rejectPaid400(req, res, { error: "request_hash must be a string" });
+        return;
       }
 
-      const total = rolls.reduce((a, b) => a + b, 0);
-      const rHash = request_hash || `dice:${dice}`;
+      usageStats.totalRequests++;
+      const { seed, proof, below } = createDrawProof(
+        "dice",
+        [numDice, sides],
+        request_hash ?? "",
+      );
+      const rolls = Array.from({ length: numDice }, () => below(sides) + 1);
+      const total = rolls.reduce((sum, roll) => sum + roll, 0);
+
+      const rHash = proof.request_hash;
       const attestation = await generateAttestation(seed, rHash);
 
       const result: RandomnessResult = {
         type: "dice",
         value: { total, rolls },
-        params: { dice, num_dice: numDice, sides },
+        params: { proof_version: proof.version, dice, num_dice: numDice, sides },
       };
 
       const commitment = await runCommitments(
@@ -1489,6 +1491,7 @@ app.post(
         min_possible: numDice,
         max_possible: numDice * sides,
         random_seed: seed,
+        proof,
         attestation,
         timestamp: Date.now(),
         tee_type: TEE_TYPE,

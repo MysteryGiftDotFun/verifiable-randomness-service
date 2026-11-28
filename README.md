@@ -1,5 +1,7 @@
 # Verifiable Randomness Service
 
+Development and build tooling require **Node.js 24 or newer**. When using the parent Mystery Gift workspace, pnpm selects its pinned Node 24 runtime automatically.
+
 This service provides the live Mystery Gift randomness product at `https://rng.mysterygift.fun`.
 
 **Dual mode on the landing page:**

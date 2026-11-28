@@ -949,7 +949,7 @@ Pick multiple unique winners from an array.
 }
 ```
 
-**Algorithm**: Fisher-Yates partial shuffle (deterministic, collision-free)
+**Algorithm**: Fisher–Yates partial shuffle over original indices. Equal item values retain distinct indices.
 
 ---
 
@@ -1372,3 +1372,27 @@ await db.save({
 - **GitHub**: https://github.com/MysteryGiftDotFun/verifiable-randomness-service
 - **Email**: hello@mysterygift.fun
 - **Documentation**: https://docs.mysterygift.fun
+
+
+## Reproduce a shuffle, winner selection, or dice result
+
+The response includes `proof.version` and `proof.request_hash` for these three operations. Use the version to select the verification algorithm. Existing responses without a version use the legacy format. For larger legacy requests, part of the random input was unavailable to independent verifiers.
+
+For version `hmac-sha256-v1`:
+
+1. Determine the input tuple from the original request. Use `[items]` for shuffle, `[items, count]` for winners with default count 1, and `[numberOfDice, sides]` for dice. The request challenge is the caller's `request_hash` string or an empty string. Serialize `["hmac-sha256-v1", operation, inputTuple, challenge]` as UTF-8 using ECMAScript `JSON.stringify`. Keep original item order and object property order from the parsed request.
+2. Compute the lowercase SHA-256 hex digest of the serialized tuple. Compare it with `proof.request_hash`.
+3. Verify the TDX quote and compare the first 32 bytes of its report data with the SHA-256 digest of the UTF-8 concatenation of the response's `random_seed` and `proof.request_hash` hex strings. Development responses use simulated attestations.
+4. Generate HMAC-SHA256 blocks using the 32 decoded seed bytes as the key. The message is the 32 decoded request hash bytes followed by a four-byte unsigned big-endian counter, starting at zero. Read each block as eight consecutive big-endian 32-bit unsigned integers. To draw below a bound `n`, read until a value is strictly below `2**32 - (2**32 % n)`, then use its remainder modulo `n`.
+5. For shuffle, walk from the last position down through index 1, swapping position `i` with a draw below `i + 1`. For winners, start with the original indices in order. At each winner position `i` starting at zero, swap with `i + drawBelow(items.length - i)`, then report the item and original index now at position `i`. For dice, make one draw below the side count per die and add 1. Compare the reproduced values with the response.
+
+Production readiness checks also cover case variants and a single trailing slash on paid POST routes. A missing TEE or replay backend yields 503 before payment for public requests.
+
+Public paid calls claim the verified authorization before running the RNG request. A differently encoded payment header for the same authorization shares that claim. Request validation failures release the claim. Once the handler returns a successful result to the x402 middleware, the claim stays in place during settlement and for the replay window. Use the payment receipt to investigate a facilitator error before starting a new purchase.
+
+
+## Recover a paid response
+
+Send an `Idempotency-Key` of 1–128 ASCII letters, digits, periods, underscores, or hyphens with the signed public request. Retry with the same key, exact payment header bytes, method, URL including query, and JSON body. A completed retry returns the saved randomness result and `Payment-Response` with `Idempotency-Replayed: true`, preserving the original draw. Changed request contents or key return 409. Response recovery is scoped to that signed payment and requires Redis even during development.
+
+The worker journals up to 1 MiB of result data before settlement and stores the confirmed settlement receipt before response delivery. Records expire one hour after admission. A result above the bound aborts settlement. An interrupted operation or unclear settlement returns 202 with `PAYMENT_RECONCILIATION_REQUIRED`. Verify facilitator and chain evidence before starting another paid draw. A validation failure before settlement releases the reservation. Recovery uses the service's protected Redis storage, which now contains the saved result as well as replay claims.
