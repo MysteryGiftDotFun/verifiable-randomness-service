@@ -38,3 +38,22 @@ export function createDrawProof(
     below,
   };
 }
+
+export function computeRequestHash(
+  operation: "shuffle" | "winners" | "dice",
+  input: unknown[],
+  challenge: string,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify([VERSION, operation, input, challenge]))
+    .digest("hex");
+}
+
+export function verifyRequestHash(
+  operation: "shuffle" | "winners" | "dice",
+  input: unknown[],
+  challenge: string,
+  requestHash: string,
+): boolean {
+  return computeRequestHash(operation, input, challenge) === requestHash;
+}
